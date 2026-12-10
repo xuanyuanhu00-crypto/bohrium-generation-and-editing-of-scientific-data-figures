@@ -352,11 +352,6 @@ def draw_series(ax, panel, data):
             interval = row['interval'] or [y, y]
             if (log_x and x <= 0) or (log_y and (interval[0] <= 0 or (baseline is not None and baseline <= 0))):
                 raise ValueError(f'{data["id"]}, row {row["source_row"]}: non-positive value or bound on a log axis')
-            for axis, observed in [('x', [x]), ('y', interval + ([baseline] if baseline is not None else []))]:
-                if f'{axis}lim' in panel:
-                    limits = panel[f'{axis}lim']
-                    if min(observed) < min(limits) or max(observed) > max(limits):
-                        warnings.append(f'row {row["source_row"]}: {axis} limit excludes plotted evidence')
         rows = sorted(rows, key=lambda row: row['artist_x']) if kind == 'line' else rows
         if kind == 'line':
             ax.plot([row['artist_x'] for row in rows], [row['y'] if row['y'] is not None else math.nan for row in rows],
@@ -395,6 +390,37 @@ def draw_series(ax, panel, data):
     data['warnings'] = warnings
 
 
+def assess_axis_visibility(ax, data):
+    limits = {'x': sorted(ax.get_xlim()), 'y': sorted(ax.get_ylim())}
+    counts = dict.fromkeys(('fully_visible', 'range_truncated', 'center_hidden', 'not_applicable'), 0)
+
+    def outside(dimension, value):
+        lower, upper = limits[dimension]
+        return value < lower or value > upper
+
+    for row in data['rows']:
+        reasons = []
+        if row['status'] == 'missing':
+            visibility = 'not_applicable'
+        elif data['type'] == 'heatmap':
+            visibility = 'fully_visible'
+        else:
+            centers = [axis + '_center' for axis in ('x', 'y') if outside(axis, row[f'artist_{axis}'])]
+            truncated = [label for label, value in zip(('interval_lower', 'interval_upper'), row['interval'] or [])
+                         if outside('y', value)]
+            if 'bar_baseline' in data and outside('y', data['bar_baseline']):
+                truncated.append('bar_baseline')
+            reasons = centers + truncated
+            visibility = 'center_hidden' if centers else 'range_truncated' if truncated else 'fully_visible'
+        row['axis_visibility'] = visibility
+        row['clipped_evidence'] = reasons
+        counts[visibility] += 1
+        if reasons:
+            data['warnings'].append(f'row {row["source_row"]}: {visibility} ({", ".join(reasons)})')
+    data['axis_visibility'] = {'limits': limits, 'counts': counts}
+    return counts['center_hidden'] + counts['range_truncated']
+
+
 def export(spec_file, output, stem):
     import matplotlib as mpl
     mpl.use('Agg')
@@ -424,6 +450,7 @@ def export(spec_file, output, stem):
                                  figsize=(width / 25.4, height / 25.4), layout='constrained')
         if spec.get('title'):
             fig.suptitle(spec['title'], fontweight='bold')
+        clipped_marks = 0
         for ax, panel, record in zip(axes.flat, panels, data):
             ax.set_gid(panel['id'] + '-panel')
             for dimension in ('x', 'y'):
@@ -433,14 +460,17 @@ def export(spec_file, output, stem):
                     getattr(ax, f'set_{dimension}lim')(*panel[f'{dimension}lim'])
             if panel['type'] == 'heatmap':
                 heatmap(ax, panel, record)
+                record['warnings'] = []
             else:
                 draw_series(ax, panel, record)
-            ax.set(xlabel=panel.get('xlabel', ''), ylabel=panel.get('ylabel', ''))
+            clipped = assess_axis_visibility(ax, record)
+            clipped_marks += clipped
+            clip_note = f'Axis limits hide or truncate {clipped} data mark(s)' if clipped else ''
+            ax.set(xlabel='\n'.join(filter(None, [panel.get('xlabel'), panel.get('caption'), clip_note])),
+                   ylabel=panel.get('ylabel', ''))
             left_title = '  '.join(part for part in (panel.get('display_label'), panel.get('title')) if part)
             if left_title:
                 ax.set_title(left_title, loc='left', fontweight='bold', pad=8)
-            if panel.get('caption'):
-                ax.set_xlabel('\n'.join(filter(None, [panel.get('xlabel'), panel['caption']])))
         for ax in list(axes.flat)[len(panels):]:
             fig.delaxes(ax)
         output.mkdir(parents=True, exist_ok=True)
@@ -463,7 +493,9 @@ def export(spec_file, output, stem):
             pdf = pdf_metadata(artifacts['pdf'])
             pdf['unverified'] = [check for field, check in [('page_size_pt', 'page size'), ('fonts', 'font embedding'),
                                  ('extractable_text_chars', 'text extraction')] if field not in pdf]
-            audit = {'version': '1.0.0', 'spec_sha256': checksum(spec_file), 'matplotlib': mpl.__version__, 'status': 'rendered',
+            status = 'partial' if clipped_marks else 'rendered'
+            audit = {'version': '1.2.0', 'spec_sha256': checksum(spec_file), 'matplotlib': mpl.__version__, 'status': status,
+                     'axis_clipped_marks': clipped_marks,
                      'size_mm': [width, height], 'requested_dpi': dpi, 'font': {'family': family, 'file': font_path},
                      'svg': {'text_elements': sum(node.tag.endswith('}text') for node in tree.iter()), 'verified_mark_ids': len(expected_ids)},
                      'png': png, 'pdf': pdf, 'panels': data,
@@ -473,27 +505,110 @@ def export(spec_file, output, stem):
             mapping = temp / f'{stem}.mapping.json'
             mapping.write_text(json.dumps(audit, ensure_ascii=False, indent=2, allow_nan=False) + '\n', encoding='utf-8')
             mapping.replace(output / mapping.name)
-    return {'status': 'rendered', 'marks': len(expected_ids), 'mapping': str(output / mapping.name)}
+    return {'status': status, 'marks': len(expected_ids), 'axis_clipped_marks': clipped_marks,
+            'mapping': str(output / mapping.name)}
 
 
 def compare(before, after):
     def index(path):
         report = json.loads(path.read_text(encoding='utf-8'))
-        rows, sources, panels = {}, {}, {}
+        rows, sources, panels, legend, styles, visibility = {}, {}, {}, {}, {}, {}
         for panel in report['panels']:
             panel_id = panel['id']
             sources[panel_id] = panel['source']
             panels[panel_id] = {k: panel.get(k) for k in ('type', 'axes', 'x_categories', 'y_categories',
                                   'value_transform', 'interval_definition', 'color_mapping', 'bar_baseline')}
+            series = panel.get('series', {})
+            legend[panel_id] = {'labels': {key: value['label'] for key, value in series.items()},
+                                'order': panel.get('legend_order', [])}
+            styles[panel_id] = {key: {field: value.get(field) for field in ('color', 'marker', 'linestyle')}
+                                for key, value in series.items()}
             for row in panel['rows']:
-                rows[row['id']] = row
-        return rows, sources, panels
+                mark = row['id']
+                rows[mark] = {key: value for key, value in row.items() if key not in ('axis_visibility', 'clipped_evidence')}
+                if 'axis_visibility' in row:
+                    visibility[mark] = (row['axis_visibility'], row.get('clipped_evidence', []))
+        return rows, sources, panels, legend, styles, visibility, report.get('status')
 
-    (a, sources_a, panels_a), (b, sources_b, panels_b) = index(before), index(after)
-    return {'added': sorted(b.keys() - a.keys()), 'removed': sorted(a.keys() - b.keys()),
-            'modified': sorted(key for key in a.keys() & b.keys() if a[key] != b[key]),
-            'source_changes': sorted(key for key in sources_a.keys() | sources_b.keys() if sources_a.get(key) != sources_b.get(key)),
-            'panel_mapping_changes': sorted(key for key in panels_a.keys() | panels_b.keys() if panels_a.get(key) != panels_b.get(key))}
+    def changes(first, second):
+        return sorted(key for key in first.keys() | second.keys() if first.get(key) != second.get(key))
+
+    a, sources_a, panels_a, legend_a, style_a, visibility_a, status_a = index(before)
+    b, sources_b, panels_b, legend_b, style_b, visibility_b, status_b = index(after)
+    report = {'added': sorted(b.keys() - a.keys()), 'removed': sorted(a.keys() - b.keys()),
+              'modified': sorted(key for key in a.keys() & b.keys() if a[key] != b[key]),
+              'source_changes': changes(sources_a, sources_b), 'panel_mapping_changes': changes(panels_a, panels_b),
+              'legend_binding_changes': changes(legend_a, legend_b), 'axis_visibility_changes': changes(visibility_a, visibility_b)}
+    incomplete = [name for name, status, rows, visibility in (('before', status_a, a, visibility_a),
+                                                              ('after', status_b, b, visibility_b))
+                  if status != 'rendered' or rows.keys() != visibility.keys()]
+    return {**report, 'series_style_changes': changes(style_a, style_b), 'incomplete_axis_visibility': incomplete,
+            'style_only_pass': not any(report.values()) and not incomplete}
+
+
+def verify(spec_path, mapping_path):
+    spec = json.loads(spec_path.read_text(encoding='utf-8-sig'))
+    report = json.loads(mapping_path.read_text(encoding='utf-8'))
+    findings = []
+    if report.get('spec_sha256') != checksum(spec_path):
+        findings.append({'kind': 'spec_revision'})
+
+    panels = spec['panels']
+    rendered_panels = report['panels']
+    panel_ids = [panel['id'] for panel in panels]
+    if panel_ids != [panel['id'] for panel in rendered_panels]:
+        findings.append({'kind': 'panel_order_or_membership'})
+    found = {panel['id']: panel for panel in rendered_panels}
+    rederived_rows = 0
+    for panel in panels:
+        expected = prepare(panel, spec_path.resolve().parent)
+        actual = found.get(panel['id'])
+        if actual is None:
+            continue
+        if any(actual['source'].get(key) != expected['source'][key] for key in ('sha256', 'sheet', 'header_row')):
+            findings.append({'kind': 'source_revision', 'panel': panel['id']})
+        panel_fields = ('type', 'fields', 'filtered_out_rows', 'axes', 'x_type', 'x_categories', 'y_categories',
+                        'series', 'legend_order', 'value_transform', 'interval_definition')
+        changed_fields = [key for key in panel_fields if actual.get(key) != expected[key]]
+        if changed_fields:
+            findings.append({'kind': 'panel_mapping', 'panel': panel['id'], 'fields': changed_fields})
+
+        expected_ids = [row['id'] for row in expected['rows']]
+        if [row['id'] for row in actual['rows']] != expected_ids:
+            findings.append({'kind': 'row_order_or_membership', 'panel': panel['id']})
+        else:
+            for old, fresh in zip(actual['rows'], expected['rows']):
+                changed_fields = [key for key, value in fresh.items() if key not in old or old[key] != value]
+                if changed_fields:
+                    findings.append({'kind': 'row_mapping', 'panel': panel['id'], 'mark': fresh['id'],
+                                     'fields': changed_fields})
+                else:
+                    rederived_rows += 1
+
+    artifacts = report['artifacts']
+    checked_artifacts = []
+    for form in ('svg', 'png', 'pdf'):
+        entry = artifacts.get(form, {})
+        filename = entry.get('filename', '')
+        if not re.fullmatch(r'[A-Za-z][A-Za-z0-9_-]*\.' + form, filename):
+            findings.append({'kind': 'invalid_artifact_name', 'format': form})
+            continue
+        path = mapping_path.parent / filename
+        if not path.is_file():
+            findings.append({'kind': 'missing_artifact', 'format': form, 'filename': filename})
+        elif checksum(path) != entry.get('sha256'):
+            findings.append({'kind': 'artifact_revision', 'format': form, 'filename': filename})
+        else:
+            checked_artifacts.append(form)
+
+    visibility = [row.get('axis_visibility') for panel in rendered_panels for row in panel['rows']]
+    clipped = sum(state in ('range_truncated', 'center_hidden') for state in visibility)
+    status = 'partial' if clipped else 'rendered'
+    if (any(state not in ('fully_visible', 'range_truncated', 'center_hidden', 'not_applicable') for state in visibility)
+            or report.get('axis_clipped_marks') != clipped or report.get('status') != status):
+        findings.append({'kind': 'inconsistent_visibility_status'})
+    return {'same_revision': not findings, 'render_status': report.get('status'),
+            'source_rows_rederived': rederived_rows, 'artifacts_verified': checked_artifacts, 'findings': findings}
 
 
 def main():
@@ -503,8 +618,14 @@ def main():
     if len(sys.argv) > 1 and sys.argv[1] == 'compare':
         parser.add_argument('before', type=Path)
         parser.add_argument('after', type=Path)
+        parser.add_argument('--style-only', action='store_true', help='Use exit code 1 for changes to scientific encodings, data or visibility')
         args = parser.parse_args(sys.argv[2:])
         action = lambda: compare(args.before, args.after)
+    elif len(sys.argv) > 1 and sys.argv[1] == 'verify':
+        parser.add_argument('spec', type=Path)
+        parser.add_argument('mapping', type=Path)
+        args = parser.parse_args(sys.argv[2:])
+        action = lambda: verify(args.spec, args.mapping)
     else:
         parser.add_argument('spec', type=Path)
         parser.add_argument('--out', type=Path, required=True)
@@ -512,10 +633,15 @@ def main():
         args = parser.parse_args()
         action = lambda: export(args.spec, args.out, args.stem)
     try:
-        print(json.dumps(action(), ensure_ascii=True))
+        report = action()
+        print(json.dumps(report, ensure_ascii=True))
+        if getattr(args, 'style_only', False) and not report['style_only_pass']:
+            return 1
+        if not report.get('same_revision', True):
+            return 1
     except (ValueError, TypeError, KeyError, OSError, ImportError, csv.Error, ET.ParseError) as error:
         parser.exit(2, f'chart: {error}\n')
 
 
 if __name__ == '__main__':
-    main()
+    raise SystemExit(main())
