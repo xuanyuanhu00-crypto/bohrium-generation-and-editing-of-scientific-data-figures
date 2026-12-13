@@ -150,8 +150,10 @@ def evidence_id(panel_id, series, identifier):
 
 def prepare(panel, spec_dir, snapshots=None):
     panel_id, kind = panel['id'], panel['type']
-    if kind not in ('line', 'scatter', 'bar', 'heatmap'):
+    if kind not in ('line', 'scatter', 'bar', 'heatmap', 'boxplot'):
         raise ValueError(f'{panel_id}: unsupported chart type {kind!r}')
+    if kind == 'boxplot' and (panel.get('error') or 'baseline' in panel):
+        raise ValueError(f'{panel_id}: a boxplot takes raw observations and a whisker convention')
     rows, headers, source = read_table(panel['source'], spec_dir, snapshots)
     fields = required_columns(panel)
     missing_columns = set(fields) - set(headers)
@@ -162,7 +164,7 @@ def prepare(panel, spec_dir, snapshots=None):
     if not selected:
         raise ValueError(f'{panel_id}: no source rows match the selection')
     x_type = panel.get('x_type', 'numeric' if kind in ('line', 'scatter') else 'category')
-    if x_type not in ('numeric', 'category') or (kind in ('bar', 'heatmap') and x_type != 'category'):
+    if x_type not in ('numeric', 'category') or (kind in ('bar', 'heatmap', 'boxplot') and x_type != 'category'):
         raise ValueError(f'{panel_id}: incompatible x_type {x_type!r}')
     if kind == 'heatmap' and (panel.get('error') or panel.get('group') or panel.get('series')):
         raise ValueError(f'{panel_id}: heatmap needs one observed value per category pair')
@@ -211,7 +213,8 @@ def prepare(panel, spec_dir, snapshots=None):
         else:
             value = None if yraw in missing else finite(yraw, context)
             y = None if value is None else finite(value * factor + offset, context)
-            coordinate_key = (group, x) if kind != 'scatter' else (group, tuple(key_parts) if keys else identifier)
+            coordinate_key = ((group, tuple(key_parts) if keys else identifier)
+                              if kind in ('scatter', 'boxplot') else (group, x))
         if coordinate_key in seen:
             raise ValueError(f'{context}: duplicate plotted key {coordinate_key!r}; resolve the data grain')
         seen.add(coordinate_key)
@@ -333,6 +336,78 @@ def heatmap(ax, panel, data):
     cbar.ax.set_gid(figure_id + '-colorbar')
     data['color_mapping'] = {'map': scale.cmap.name, 'vmin': lower, 'vmax': upper,
                              'omitted_grid_cells': len(xc) * len(yc) - len(data['rows'])}
+
+
+def draw_boxplots(ax, panel, data):
+    from matplotlib.cbook import boxplot_stats
+    from matplotlib.patches import Patch
+
+    whisker_factor = finite(panel.get('whisker_iqr', 1.5), 'whisker_iqr')
+    observation_display = panel.get('observations', 'outliers')
+    if whisker_factor <= 0 or observation_display not in ('all', 'outliers'):
+        raise ValueError(f'{data["id"]}: use a positive whisker_iqr and observations=all or outliers')
+    categories = data['x_categories']
+    series = data['series']
+    width = 0.76 / len(series)
+    groups = {}
+    for row in data['rows']:
+        groups.setdefault((row['x'], row['series']), []).append(row)
+    summaries, warnings = [], []
+    for category, series_key in groups:
+        rows = groups[(category, series_key)]
+        visible = [row for row in rows if row['status'] == 'plotted']
+        if not visible:
+            warnings.append(f'{category!r}, {series_key!r}: all observations missing; box omitted')
+            continue
+        values = [row['y'] for row in visible]
+        if panel.get('yscale') == 'log' and min(values) <= 0:
+            raise ValueError(f'{data["id"]}, {category!r}: non-positive observation on a log axis')
+        if 'ylim' in panel and (min(values) < min(panel['ylim']) or max(values) > max(panel['ylim'])):
+            warnings.append(f'{category!r}, {series_key!r}: y limit excludes source observations')
+        stats = boxplot_stats(values, whis=whisker_factor)[0]
+        style = series[series_key]
+        position = categories.index(category) + (style['index'] - (len(series) - 1) / 2) * width
+        box_id = evidence_id(data['id'] + '-box', series_key, category)
+        artists = ax.bxp([stats], positions=[position], widths=width * 0.82, patch_artist=True,
+                         manage_ticks=False, showfliers=False,
+                         boxprops={'facecolor': style['color'], 'edgecolor': '#263848', 'alpha': 0.55},
+                         medianprops={'color': '#172B3D', 'linewidth': 1.45},
+                         whiskerprops={'color': '#263848'}, capprops={'color': '#263848'})
+        artist_ids = []
+        for kind in ('boxes', 'medians', 'whiskers', 'caps'):
+            for member, artist in enumerate(artists[kind], 1):
+                artist_id = f'{box_id}-{kind}-{member}'
+                artist.set_gid(artist_id)
+                artist_ids.append(artist_id)
+        plotted = {}
+        for row in visible:
+            is_outlier = row['y'] < stats['whislo'] or row['y'] > stats['whishi']
+            row.update(box_id=box_id, outlier=bool(is_outlier), visible_mark=False)
+            if observation_display == 'all' or is_outlier:
+                plotted.setdefault(row['y'], []).append(row)
+        for value, tied_rows in plotted.items():
+            spacing = min(width * 0.13, width * 0.50 / len(tied_rows))
+            for rank, row in enumerate(sorted(tied_rows, key=lambda item: item['id'])):
+                x = position + (rank - (len(tied_rows) - 1) / 2) * spacing
+                outlier = row['outlier']
+                ax.plot([x], [value], linestyle='none', marker='D' if outlier else style['marker'],
+                        markersize=4 if outlier else 3, markerfacecolor='white' if outlier else style['color'],
+                        markeredgecolor='#263848', markeredgewidth=0.55, gid=row['id'], zorder=3)
+                row.update(artist_x=x, artist_y=value, visible_mark=True)
+        summaries.append({'id': box_id, 'category': category, 'series': series_key,
+                          'n': len(visible), 'missing_count': len(rows) - len(visible),
+                          'observation_ids': [row['id'] for row in visible], 'artist_ids': artist_ids,
+                          'statistics': {key: float(stats[key]) for key in ('q1', 'med', 'q3', 'whislo', 'whishi')}})
+    ax.set_xticks(range(len(categories)), categories, rotation=panel.get('x_label_rotation', 0))
+    ax.set_xlim(-0.5, len(categories) - 0.5)
+    if data['legend_order']:
+        handles = [Patch(facecolor=style['color'], label=style['label'], alpha=0.55) for style in series.values()]
+        ax.legend(handles=handles, loc=panel.get('legend_loc', 'best'), frameon=False)
+    convention = f'{whisker_factor:g}×IQR whiskers'
+    ax.set_title(convention, loc='right', fontsize='small', color='#364A5E', pad=7)
+    data['box_mapping'] = {'whisker_iqr': whisker_factor, 'quartiles': 'linear interpolation',
+                           'observations': observation_display, 'groups': summaries}
+    data['warnings'] = warnings
 
 
 def draw_series(ax, panel, data):
@@ -508,6 +583,8 @@ def export(spec_file, output, stem):
                     getattr(ax, f'set_{dimension}lim')(*panel[f'{dimension}lim'])
             if panel['type'] == 'heatmap':
                 heatmap(ax, panel, record)
+            elif panel['type'] == 'boxplot':
+                draw_boxplots(ax, panel, record)
             else:
                 draw_series(ax, panel, record)
             ax.set(xlabel=panel.get('xlabel', ''), ylabel=panel.get('ylabel', ''))
@@ -531,7 +608,10 @@ def export(spec_file, output, stem):
             plt.close(fig)
             tree = ET.parse(artifacts['svg'])
             svg_ids = Counter(item.attrib['id'] for item in tree.iter() if 'id' in item.attrib)
-            expected_ids = {row['id'] for panel in data for row in panel['rows'] if row['status'] == 'plotted'}
+            expected_ids = {row['id'] for panel in data for row in panel['rows']
+                            if row['status'] == 'plotted' and row.get('visible_mark', True)}
+            expected_ids.update(artist_id for panel in data for box in panel.get('box_mapping', {}).get('groups', [])
+                                for artist_id in box['artist_ids'])
             if any(svg_ids[key] != 1 for key in expected_ids):
                 raise ValueError('one or more data marks are missing or duplicated in the editable SVG')
             png = png_metadata(artifacts['png'])
@@ -541,7 +621,7 @@ def export(spec_file, output, stem):
             pdf = pdf_metadata(artifacts['pdf'])
             pdf['unverified'] = [check for field, check in [('page_size_pt', 'page size'), ('fonts', 'font embedding'),
                                  ('extractable_text_chars', 'text extraction')] if field not in pdf]
-            audit = {'version': '1.3.0', 'spec_sha256': hashlib.sha256(spec_data).hexdigest(),
+            audit = {'version': '1.4.0', 'spec_sha256': hashlib.sha256(spec_data).hexdigest(),
                      'matplotlib': mpl.__version__, 'status': 'rendered',
                      'size_mm': [width, height], 'requested_dpi': dpi, 'font': {
                          'family': family, 'file': font_path, 'sha256': checksum(Path(font_path))},
@@ -563,7 +643,7 @@ def compare(before, after):
             panel_id = panel['id']
             sources[panel_id] = panel['source']
             panels[panel_id] = {k: panel.get(k) for k in ('type', 'axes', 'x_categories', 'y_categories',
-                                  'value_transform', 'interval_definition', 'color_mapping', 'bar_baseline')}
+                                  'value_transform', 'interval_definition', 'color_mapping', 'bar_baseline', 'box_mapping')}
             panels[panel_id]['legend'] = [{key: item['label']} for key, item in panel['series'].items()
                                          if item['label'] in panel['legend_order']]
             for row in panel['rows']:
