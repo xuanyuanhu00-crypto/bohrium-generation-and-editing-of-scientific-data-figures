@@ -5,10 +5,13 @@ import argparse
 from collections import Counter
 import csv
 import hashlib
+import io
 import json
 import math
+import os
 from pathlib import Path
 import re
+from shutil import copyfile
 from tempfile import TemporaryDirectory
 import xml.etree.ElementTree as ET
 
@@ -41,9 +44,9 @@ def finite(value, context):
     return number
 
 
-def csv_records(path, source):
+def csv_records(data, path, source):
     delimiter = source.get('delimiter', '\t' if path.suffix.lower() == '.tsv' else ',')
-    with path.open(encoding=source.get('encoding', 'utf-8-sig'), newline='') as stream:
+    with io.TextIOWrapper(io.BytesIO(data), encoding=source.get('encoding', 'utf-8-sig'), newline='') as stream:
         reader = csv.reader(stream, delimiter=delimiter, strict=True)
         row_number = 1
         for row in reader:
@@ -51,12 +54,12 @@ def csv_records(path, source):
             row_number = reader.line_num + 1
 
 
-def xlsx_records(path, source):
+def xlsx_records(data, path, source):
     try:
         from openpyxl import load_workbook
     except ImportError:
         raise ValueError('openpyxl is required for XLSX inputs') from None
-    book = load_workbook(path, read_only=True, data_only=True)
+    book = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
     try:
         if 'sheet' not in source:
             raise ValueError(f'{path.name}: specify one of the source sheets {book.sheetnames}')
@@ -66,13 +69,25 @@ def xlsx_records(path, source):
         book.close()
 
 
-def read_table(source, spec_dir):
+def source_bytes(source, spec_dir, snapshots):
     path = (spec_dir / source['path']).resolve()
+    if path not in snapshots:
+        data = path.read_bytes()
+        snapshots[path] = data, hashlib.sha256(data).hexdigest()
+    data, digest = snapshots[path]
+    expected = source.get('sha256')
+    if expected is not None and (not isinstance(expected, str) or expected.lower() != digest):
+        raise ValueError(f'{path.name}: SHA-256 differs from the pinned source.sha256 revision')
+    return path, data, digest
+
+
+def read_table(source, spec_dir, snapshots=None):
+    path, data, digest = source_bytes(source, spec_dir, {} if snapshots is None else snapshots)
     suffix = path.suffix.lower()
     if suffix in ('.csv', '.tsv'):
-        records = csv_records(path, source)
+        records = csv_records(data, path, source)
     elif suffix == '.xlsx':
-        records = xlsx_records(path, source)
+        records = xlsx_records(data, path, source)
     else:
         raise ValueError(f'{path.name}: use CSV, TSV or XLSX, or transcribe with original source locators')
     target = source.get('header_row', 1)
@@ -95,7 +110,7 @@ def read_table(source, spec_dir):
             rows.append((row_number, dict(zip(headers, padded))))
     if not headers or not rows:
         raise ValueError(f'{path.name}: header or source rows missing')
-    info = {'path': str(path), 'sha256': checksum(path), 'header_row': target, 'sheet': source.get('sheet')}
+    info = {'path': str(path), 'sha256': digest, 'header_row': target, 'sheet': source.get('sheet')}
     return rows, headers, info
 
 
@@ -133,11 +148,11 @@ def evidence_id(panel_id, series, identifier):
     return f'{panel_id}-mark-{hashlib.sha256(fingerprint).hexdigest()[:20]}'
 
 
-def prepare(panel, spec_dir):
+def prepare(panel, spec_dir, snapshots=None):
     panel_id, kind = panel['id'], panel['type']
     if kind not in ('line', 'scatter', 'bar', 'heatmap'):
         raise ValueError(f'{panel_id}: unsupported chart type {kind!r}')
-    rows, headers, source = read_table(panel['source'], spec_dir)
+    rows, headers, source = read_table(panel['source'], spec_dir, snapshots)
     fields = required_columns(panel)
     missing_columns = set(fields) - set(headers)
     if missing_columns:
@@ -395,18 +410,78 @@ def draw_series(ax, panel, data):
     data['warnings'] = warnings
 
 
+def lock(spec_file, destination):
+    """Pin the exact documents selected in the plotting spec."""
+    spec_file, destination = spec_file.resolve(), destination.resolve()
+    if destination == spec_file:
+        raise ValueError('write the locked spec to a different file')
+    spec = json.loads(spec_file.read_text(encoding='utf-8-sig'))
+    snapshots = {}
+
+    def new_path(path):
+        try:
+            return Path(os.path.relpath(path, destination.parent)).as_posix()
+        except ValueError:
+            return path.as_posix()
+
+    for panel in spec['panels']:
+        source = panel['source']
+        path, _, digest = source_bytes(source, spec_file.parent, snapshots)
+        source.update(path=new_path(path), sha256=digest)
+    if destination in snapshots:
+        raise ValueError('write the locked spec to a different file from its data sources')
+    if spec.get('font'):
+        candidate = (spec_file.parent / spec['font']).resolve()
+        if candidate.is_file():
+            if destination == candidate:
+                raise ValueError('write the locked spec to a different file from its font')
+            spec['font'] = new_path(candidate)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=destination.parent) as staging:
+        locked_spec = Path(staging) / destination.name
+        locked_spec.write_text(json.dumps(spec, ensure_ascii=False, indent=2, allow_nan=False) + '\n', encoding='utf-8')
+        locked_spec.replace(destination)
+    return {'status': 'locked', 'source_files': len(snapshots), 'spec': str(destination)}
+
+
+def publish(files, output):
+    """Keep existing delivery files usable if a replacement raises an I/O error."""
+    backup_dir = files[0].parent / 'previous'
+    backup_dir.mkdir()
+    for path in files:
+        destination = output / path.name
+        if destination.is_file():
+            copyfile(destination, backup_dir / path.name)
+    installed = []
+    try:
+        for path in files:
+            destination = output / path.name
+            path.replace(destination)
+            installed.append(destination)
+    except OSError:
+        for destination in reversed(installed):
+            previous = backup_dir / destination.name
+            if previous.is_file():
+                previous.replace(destination)
+            else:
+                destination.unlink()
+        raise
+
+
 def export(spec_file, output, stem):
     import matplotlib as mpl
     mpl.use('Agg')
     from matplotlib import pyplot as plt
 
-    spec = json.loads(spec_file.read_text(encoding='utf-8-sig'))
+    spec_data = spec_file.read_bytes()
+    spec = json.loads(spec_data.decode('utf-8-sig'))
     directory = spec_file.resolve().parent
     panels = spec['panels']
     ids = [panel['id'] for panel in panels]
     if not ids or len(ids) != len(set(ids)) or any(not re.fullmatch(r'[A-Za-z][A-Za-z0-9_-]*', key) for key in [stem, *ids]):
         raise ValueError('provide a valid stem and one or more uniquely named panels')
-    data = [prepare(panel, directory) for panel in panels]
+    snapshots = {}
+    data = [prepare(panel, directory, snapshots) for panel in panels]
     family, font_path = pick_font(spec, data, directory)
     width, height = [finite(spec.get(k, default), k) for k, default in [('width_mm', 160), ('height_mm', 100)]]
     dpi = finite(spec.get('dpi', 300), 'dpi')
@@ -443,6 +518,9 @@ def export(spec_file, output, stem):
                 ax.set_xlabel('\n'.join(filter(None, [panel.get('xlabel'), panel['caption']])))
         for ax in list(axes.flat)[len(panels):]:
             fig.delaxes(ax)
+        # Resolve constrained layout once on the same canvas before any backend saves it.
+        fig.canvas.draw()
+        fig.set_layout_engine('none')
         output.mkdir(parents=True, exist_ok=True)
         with TemporaryDirectory(dir=output) as staging:
             temp = Path(staging)
@@ -463,16 +541,17 @@ def export(spec_file, output, stem):
             pdf = pdf_metadata(artifacts['pdf'])
             pdf['unverified'] = [check for field, check in [('page_size_pt', 'page size'), ('fonts', 'font embedding'),
                                  ('extractable_text_chars', 'text extraction')] if field not in pdf]
-            audit = {'version': '1.0.0', 'spec_sha256': checksum(spec_file), 'matplotlib': mpl.__version__, 'status': 'rendered',
-                     'size_mm': [width, height], 'requested_dpi': dpi, 'font': {'family': family, 'file': font_path},
+            audit = {'version': '1.3.0', 'spec_sha256': hashlib.sha256(spec_data).hexdigest(),
+                     'matplotlib': mpl.__version__, 'status': 'rendered',
+                     'size_mm': [width, height], 'requested_dpi': dpi, 'font': {
+                         'family': family, 'file': font_path, 'sha256': checksum(Path(font_path))},
+                     'generation': {'source_snapshots': len(snapshots), 'layout': 'frozen_once'},
                      'svg': {'text_elements': sum(node.tag.endswith('}text') for node in tree.iter()), 'verified_mark_ids': len(expected_ids)},
                      'png': png, 'pdf': pdf, 'panels': data,
                      'artifacts': {ext: {'filename': path.name, 'sha256': checksum(path)} for ext, path in artifacts.items()}}
-            for path in artifacts.values():
-                path.replace(output / path.name)
             mapping = temp / f'{stem}.mapping.json'
             mapping.write_text(json.dumps(audit, ensure_ascii=False, indent=2, allow_nan=False) + '\n', encoding='utf-8')
-            mapping.replace(output / mapping.name)
+            publish([*artifacts.values(), mapping], output)
     return {'status': 'rendered', 'marks': len(expected_ids), 'mapping': str(output / mapping.name)}
 
 
@@ -485,6 +564,8 @@ def compare(before, after):
             sources[panel_id] = panel['source']
             panels[panel_id] = {k: panel.get(k) for k in ('type', 'axes', 'x_categories', 'y_categories',
                                   'value_transform', 'interval_definition', 'color_mapping', 'bar_baseline')}
+            panels[panel_id]['legend'] = [{key: item['label']} for key, item in panel['series'].items()
+                                         if item['label'] in panel['legend_order']]
             for row in panel['rows']:
                 rows[row['id']] = row
         return rows, sources, panels
@@ -496,6 +577,46 @@ def compare(before, after):
             'panel_mapping_changes': sorted(key for key in panels_a.keys() | panels_b.keys() if panels_a.get(key) != panels_b.get(key))}
 
 
+def replay(spec_file, mapping_file):
+    """Rebuild in a scratch directory and check the current delivered files."""
+    def source_identity(report):
+        fields = ('sha256', 'sheet', 'header_row')
+        return {panel['id']: {key: panel['source'][key] for key in fields}
+                for panel in report['panels']}
+
+    receipt = json.loads(mapping_file.read_text(encoding='utf-8'))
+    if 'generation' not in receipt:
+        raise ValueError('replay requires a mapping from the source snapshot renderer')
+    spec_sha = checksum(spec_file)
+    if spec_sha != receipt['spec_sha256']:
+        return {'status': 'different', 'findings': ['spec_sha256']}
+    suffix = '.mapping.json'
+    if not mapping_file.name.endswith(suffix):
+        raise ValueError(f'use the original {suffix} name for the currently delivered figure')
+    stem = mapping_file.name[:-len(suffix)]
+    filenames = {ext: f'{stem}.{ext}' for ext in ('svg', 'png', 'pdf')}
+    with TemporaryDirectory() as scratch:
+        temp = Path(scratch)
+        export(spec_file, temp, stem)
+        rebuilt = json.loads((temp / mapping_file.name).read_text(encoding='utf-8'))
+        differences = compare(mapping_file, temp / mapping_file.name)
+        renderer_match = (receipt['matplotlib'] == rebuilt['matplotlib']
+                          and receipt['font'].get('sha256') == rebuilt['font']['sha256'])
+        files = {}
+        for ext, filename in filenames.items():
+            delivered = mapping_file.parent / filename
+            actual = checksum(delivered) if delivered.is_file() else None
+            expected = rebuilt['artifacts'][ext]['sha256']
+            declared = receipt['artifacts'][ext]
+            files[ext] = {'actual_sha256': actual, 'replayed_sha256': expected,
+                          'matches': filename == declared['filename'] and actual == expected == declared['sha256']}
+    # A relocated identical input still has the same bytes and source cell identity.
+    differences['source_changes'] = source_identity(receipt) != source_identity(rebuilt)
+    passed = renderer_match and not any(differences.values()) and all(item['matches'] for item in files.values())
+    return {'status': 'verified' if passed else 'different', 'renderer_matches': renderer_match,
+            'artifacts': files, 'mapping_differences': differences}
+
+
 def main():
     import sys
 
@@ -505,6 +626,16 @@ def main():
         parser.add_argument('after', type=Path)
         args = parser.parse_args(sys.argv[2:])
         action = lambda: compare(args.before, args.after)
+    elif len(sys.argv) > 1 and sys.argv[1] == 'lock':
+        parser.add_argument('spec', type=Path)
+        parser.add_argument('--out', type=Path, required=True)
+        args = parser.parse_args(sys.argv[2:])
+        action = lambda: lock(args.spec, args.out)
+    elif len(sys.argv) > 1 and sys.argv[1] == 'replay':
+        parser.add_argument('spec', type=Path)
+        parser.add_argument('mapping', type=Path)
+        args = parser.parse_args(sys.argv[2:])
+        action = lambda: replay(args.spec, args.mapping)
     else:
         parser.add_argument('spec', type=Path)
         parser.add_argument('--out', type=Path, required=True)
@@ -512,10 +643,12 @@ def main():
         args = parser.parse_args()
         action = lambda: export(args.spec, args.out, args.stem)
     try:
-        print(json.dumps(action(), ensure_ascii=True))
+        result = action()
+        print(json.dumps(result, ensure_ascii=True))
+        return 1 if result.get('status') == 'different' else 0
     except (ValueError, TypeError, KeyError, OSError, ImportError, csv.Error, ET.ParseError) as error:
         parser.exit(2, f'chart: {error}\n')
 
 
 if __name__ == '__main__':
-    main()
+    raise SystemExit(main())

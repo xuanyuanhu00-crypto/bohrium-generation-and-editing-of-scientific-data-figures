@@ -2,7 +2,7 @@
 
 ## Runtime
 
-The chart helper is version 1.0.0. It uses Python 3.10+ and Matplotlib 3.7+ (tested locally with 3.10.8). CSV and TSV loading use the standard library. XLSX also requires openpyxl 3.1+ (tested with 3.1.5). Use scientific Python provided by the task, or install with `python3 -m pip install matplotlib openpyxl` in an environment where you can install packages. Use the figure helper with `inkscape` 1.x, `rsvg-convert` 2.x, or CairoSVG 2.7+ for PDF/PNG exports of externally edited SVGs. Poppler (`pdfinfo`, `pdffonts`, `pdftotext` and `pdftoppm`) can check and render the resulting PDFs. The plot helper chooses a local font with all required static glyphs, and keeps text live in SVG and embedded in PDF. Install or select a suitable available font, such as Noto Sans CJK SC for simplified Chinese, if the fallback search cannot cover the labels. Observe license and font-embedding requirements specified by the case.
+The chart helper is version 1.3.0. It uses Python 3.10+ and Matplotlib 3.7+ (tested locally with 3.10.8). CSV and TSV loading use the standard library. XLSX also requires openpyxl 3.1+ (tested with 3.1.5). Use scientific Python provided by the task, or install with `python3 -m pip install matplotlib openpyxl` in an environment where you can install packages. Use the figure helper with `inkscape` 1.x, `rsvg-convert` 2.x, or CairoSVG 2.7+ for PDF/PNG exports of externally edited SVGs. Poppler (`pdfinfo`, `pdffonts`, `pdftotext` and `pdftoppm`) can check and render the resulting PDFs. The plot helper chooses a local font with all required static glyphs, and keeps text live in SVG and embedded in PDF. Install or select a suitable available font, such as Noto Sans CJK SC for simplified Chinese, if the fallback search cannot cover the labels. Observe license and font-embedding requirements specified by the case.
 
 ```sh
 python3 /skills/weekly-skill/scripts/chart.py /app/work/plot.json --out /app/output --stem figure
@@ -11,6 +11,18 @@ python3 /skills/weekly-skill/scripts/chart.py compare /app/output/figure.mapping
 ```
 
 The first two calls each produce SVG, PDF, PNG and a mapping JSON using the chosen stem. Paths to source files in the spec are relative to the spec path unless absolute. `--stem` is a filename prefix. Retain the spec with the chart when the work order asks for reproducibility. If supplying the source separately within the output contract, preserve its resolution via a relative path or exact original input path. Map these names to the case's concrete `output_contract` in `result.json`.
+
+### Repeatable generation and delivery
+
+```sh
+python3 scripts/chart.py lock plot.json --out plot-locked.json
+python3 scripts/chart.py plot-locked.json --out delivery --stem figure
+python3 scripts/chart.py replay plot-locked.json delivery/figure.mapping.json
+```
+
+`lock` writes a separate recipe with the SHA-256 of each selected source file and adjusts relative paths when the recipe moves. The renderer checks pins before parsing, reads the same stored bytes for each panel that uses a file, and resolves the layout once. It stages all three formats and the mapping before replacing an existing delivery. Use separate stems or folders for concurrently authored versions. If a source pin fails or rendering cannot complete, keep the previous delivery. Check the source against the work order before creating a recipe for a deliberate data revision.
+
+`replay` generates fresh exports in a scratch directory, then compares rendered bytes, source identifiers and row mappings against the delivery. A changed file with an updated hash in the mapping will still differ from the replay. Exit codes are 0 for a match, 1 for a difference, and 2 for a recipe or runtime error. Compare exact bytes in the same Python/Matplotlib/font environment as the original generation. When the runtime changes, render a new version, check the semantic mapping with `compare`, and review the delivered previews and actual file formats. Use this path for the chart helper's own exports. For SVG edits performed in another application, use `figure_io.py diff` and render the revised SVG for review.
 
 ## Spec fields
 
