@@ -304,6 +304,96 @@ def diff(original, edited):
             'visual_equivalence_checked': False}
 
 
+PAINT = re.compile(r'#[0-9a-fA-F]{3}(?:[0-9a-fA-F]{3})?\Z')
+INLINE_PAINT = re.compile(
+    r'(?P<label>(?:^|;)\s*(?P<property>fill|stroke)\s*:\s*)'
+    r'(?P<value>#[0-9a-f]{3}(?:[0-9a-f]{3})?)(?=\s*(?:!\s*important\s*)?(?:;|$))', re.I)
+VISIBLE_PAINT_ELEMENTS = {'g', 'path', 'line', 'rect', 'circle', 'ellipse', 'polyline', 'polygon', 'use', 'text', 'tspan'}
+
+
+def rgb(value):
+    if not isinstance(value, str) or not PAINT.fullmatch(value):
+        raise ValueError('paint values must be #RGB or #RRGGBB colors')
+    value = value.lower()
+    return '#' + ''.join(part * 2 for part in value[1:]) if len(value) == 4 else value
+
+
+def recolor_svg(original, output, recipe):
+    """Change exact colors under named editable groups without altering data coordinates."""
+    if len({path.resolve() for path in (original, output, recipe)}) != 3:
+        raise ValueError('source SVG, recipe and edited SVG must use different paths')
+    root = read_svg(original)
+    index_svg(root)
+    edits = json.loads(recipe.read_text(encoding='utf-8-sig'))
+    if not isinstance(edits, list) or not edits:
+        raise ValueError('provide a nonempty list of color edits')
+    by_id = {node.get('id'): node for node in root.iter() if node.get('id')}
+    parents = {child: parent for parent in root.iter() for child in parent}
+    target_set = set()
+    report = []
+    for edit in edits:
+        name = edit['id']
+        candidate = by_id.get(name)
+        props = edit.get('properties', ['fill', 'stroke'])
+        if candidate is None or tag(candidate) not in VISIBLE_PAINT_ELEMENTS:
+            raise ValueError(f'{name}: target a named visible plot object or group')
+        if not isinstance(props, list) or not props or len(set(props)) != len(props) or set(props) - {'fill', 'stroke'}:
+            raise ValueError(f'{name}: properties must list fill, stroke, or both')
+        before, after = rgb(edit['from']), rgb(edit['to'])
+        if before == after:
+            raise ValueError(f'{name}: supply two different colors')
+        ancestors = []
+        node = candidate
+        while node in parents:
+            node = parents[node]
+            ancestors.append(node)
+        if any(tag(node) in ('defs', 'clipPath', 'mask', 'pattern', 'marker', 'symbol') for node in ancestors):
+            raise ValueError(f'{name}: shared definitions and clipping shapes are not editable here')
+        # Walk only paint-bearing descendants. Shared definitions and references stay intact.
+        editable = [candidate]
+        for node in editable:
+            editable.extend(child for child in node if tag(child) in VISIBLE_PAINT_ELEMENTS)
+        keys = {(node, prop) for node in editable for prop in props}
+        if target_set & keys:
+            raise ValueError(f'{name}: the requested target overlaps an earlier color edit')
+        target_set.update(keys)
+        changes = []
+        for node in editable:
+            for prop in props:
+                value = node.get(prop, '').strip()
+                if PAINT.fullmatch(value) and rgb(value) == before:
+                    node.set(prop, after)
+                    changes.append((node, prop))
+
+            def replace(match):
+                prop, value = match['property'].lower(), match['value']
+                if prop in props and rgb(value) == before:
+                    changes.append((node, 'style:' + prop))
+                    return match['label'] + after
+                return match[0]
+
+            if 'style' in node.attrib:
+                node.set('style', INLINE_PAINT.sub(replace, node.get('style')))
+        if not changes:
+            raise ValueError(f'{name}: the original color was not declared on this object or its children')
+        expected = edit.get('expected_matches', len(changes))
+        if type(expected) is not int or expected != len(changes):
+            raise ValueError(f'{name}: expected {expected} matching declarations, found {len(changes)}')
+        report.append({'id': name, 'from': before, 'to': after,
+                       'declarations': [property_name for _, property_name in changes]})
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=output.parent) as directory:
+        staged = Path(directory) / 'edited.svg'
+        ET.ElementTree(root).write(staged, encoding='utf-8', xml_declaration=True)
+        audit = diff(original, staged)
+        if audit['added'] or audit['removed'] or audit['reparented'] or audit['unaddressed_structure_changed']:
+            raise ValueError('the intended color edit would change unrelated SVG structure')
+        staged.replace(output)
+    audit['edited']['path'] = str(output)
+    audit['color_edits'] = report
+    return audit
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='action', required=True)
@@ -316,12 +406,20 @@ def main():
     comparison = commands.add_parser('diff')
     comparison.add_argument('original', type=Path)
     comparison.add_argument('edited', type=Path)
-    for command in (exporter, comparison):
+    edit = commands.add_parser('recolor')
+    edit.add_argument('original', type=Path)
+    edit.add_argument('recipe', type=Path)
+    edit.add_argument('--svg', type=Path, required=True)
+    for command in (exporter, comparison, edit):
         command.add_argument('--audit', type=Path)
     args = parser.parse_args()
     try:
         if args.action == 'export':
             report = export(args.svg, args.png, args.pdf, args.dpi, args.renderer)
+        elif args.action == 'recolor':
+            if args.audit and args.audit.resolve() in {path.resolve() for path in (args.original, args.recipe, args.svg)}:
+                raise ValueError('write the audit to its own file')
+            report = recolor_svg(args.original, args.svg, args.recipe)
         else:
             report = diff(args.original, args.edited)
         result = json.dumps(report, ensure_ascii=False, indent=2) + '\n'
@@ -329,7 +427,7 @@ def main():
             args.audit.parent.mkdir(parents=True, exist_ok=True)
             args.audit.write_text(result, encoding='utf-8')
         print(json.dumps(report, ensure_ascii=True))
-    except (OSError, ValueError, ET.ParseError, struct.error, subprocess.TimeoutExpired) as error:
+    except (KeyError, TypeError, OSError, ValueError, ET.ParseError, struct.error, subprocess.TimeoutExpired) as error:
         parser.exit(2, f'figure_io: {error}\n')
 
 

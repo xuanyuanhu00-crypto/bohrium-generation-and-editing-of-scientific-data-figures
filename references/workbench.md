@@ -12,6 +12,24 @@ python3 /skills/weekly-skill/scripts/chart.py compare /app/output/figure.mapping
 
 The first two calls each produce SVG, PDF, PNG and a mapping JSON using the chosen stem. Paths to source files in the spec are relative to the spec path unless absolute. `--stem` is a filename prefix. Retain the spec with the chart when the work order asks for reproducibility. If supplying the source separately within the output contract, preserve its resolution via a relative path or exact original input path. Map these names to the case's concrete `output_contract` in `result.json`.
 
+## Edit colors in an existing SVG
+
+If the case supplies an editable SVG, use this path for a palette edit without reconstructing measurements or reshaping the figure. Identify the stable IDs of the intended data marks and their legend swatches. When a plotting map accompanies the SVG, use its IDs for scope and leave the scientific mapping untouched. Example `colors.json`:
+
+```json
+[
+  {"id":"treatment-mark","properties":["fill"],"from":"#136b63","to":"#603f91","expected_matches":1},
+  {"id":"treatment-legend-swatch","properties":["fill"],"from":"#136b63","to":"#603f91","expected_matches":1}
+]
+```
+
+```sh
+python3 /skills/weekly-skill/scripts/figure_io.py recolor input.svg colors.json --svg revised.svg --audit edit-record.json
+python3 /skills/weekly-skill/scripts/figure_io.py export revised.svg --png revised.png --pdf revised.pdf --dpi 300 --audit export-record.json
+```
+
+The helper changes matching hexadecimal fill/stroke declarations inside the named editable objects. Use the actual IDs and source colors. An optional match count checks the intended scope. Choose separate output paths and verify the legend against the rendered marks. Select the source editor for stylesheet-only colors, shared paint definitions, or SVG images with dependencies that need relinking. The edit record lists changes and preserves source and edited fingerprints.
+
 ## Spec fields
 
 At the top level set `width_mm`, `height_mm`, `dpi`, optional `font`, `font_size`, `background` or `transparent`, `title`, `columns`, and a nonempty `panels` list. `font` is a local path or installed family. A missing requested font is reported instead of silently substituted. Choose figure size for the target's final use, then check the output at that size. The default canvas is 160 × 100 mm at 300 DPI, with black text on white and 10-point body text.
