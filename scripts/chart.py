@@ -326,6 +326,10 @@ def draw_series(ax, panel, data):
 
     kind = panel['type']
     categories = data['x_categories']
+    if 'connect_absent_categories' in panel:
+        if kind != 'line' or not categories or type(panel['connect_absent_categories']) is not bool:
+            raise ValueError('connect_absent_categories requires a boolean on a categorical line panel')
+        data['connect_absent_categories'] = panel['connect_absent_categories']
     category_positions = {value: index for index, value in enumerate(categories)}
     width = 0.76 / len(data['series'])
     log_x, log_y = (panel.get(f'{key}scale', 'linear') == 'log' for key in ('x', 'y'))
@@ -359,7 +363,18 @@ def draw_series(ax, panel, data):
                         warnings.append(f'row {row["source_row"]}: {axis} limit excludes plotted evidence')
         rows = sorted(rows, key=lambda row: row['artist_x']) if kind == 'line' else rows
         if kind == 'line':
-            ax.plot([row['artist_x'] for row in rows], [row['y'] if row['y'] is not None else math.nan for row in rows],
+            xs, ys = [], []
+            for row in rows:
+                x = row['artist_x']
+                if categories and xs and x > xs[-1] + 1:
+                    gaps = categories[xs[-1] + 1:x]
+                    data.setdefault('absent_categories', []).append({'series': key, 'categories': gaps})
+                    if not panel.get('connect_absent_categories', False):
+                        xs.append(xs[-1] + 1)
+                        ys.append(math.nan)
+                xs.append(x)
+                ys.append(row['y'] if row['y'] is not None else math.nan)
+            ax.plot(xs, ys,
                     color=style['color'], linestyle=style['linestyle'], gid=f'{data["id"]}-series-{style["index"]}')
         for row in rows:
             if row['status'] == 'missing':
@@ -484,7 +499,8 @@ def compare(before, after):
             panel_id = panel['id']
             sources[panel_id] = panel['source']
             panels[panel_id] = {k: panel.get(k) for k in ('type', 'axes', 'x_categories', 'y_categories',
-                                  'value_transform', 'interval_definition', 'color_mapping', 'bar_baseline')}
+                                  'value_transform', 'interval_definition', 'color_mapping', 'bar_baseline',
+                                  'absent_categories', 'connect_absent_categories')}
             for row in panel['rows']:
                 rows[row['id']] = row
         return rows, sources, panels

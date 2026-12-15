@@ -40,6 +40,8 @@ For symmetric error spans set `error` to `{"span":"sd","label":"SD"}`. For expli
 
 Each `mapping.json` records original source fingerprints, selected rows, field names and raw values, measurement and category encodings, error intervals, source and SVG IDs, resolved font, and export metadata. `key` can be a list of column names when an observation needs a compound identifier. Use stable source keys when comparing revisions. The `compare` subcommand reports each added, removed or modified mark, alongside separate source and panel mapping changes. Check visual layout and text separately. Use `figure_io.py diff` to inspect IDs in an edited SVG, and `figure_io.py export` to render its previews. A SHA-256 match establishes file identity, while the exact sheet, header and row establish the field meaning.
 
+For a categorical line plot with several series, set `categories` to the documented order. A missing interior category breaks the affected line even when the entire row is absent. The map records `absent_categories` without adding observations. Set `connect_absent_categories: true` only for an explicit request to connect across absent categories. Explicit missing values always break lines. Numeric x spacing alone does not imply missing measurements.
+
 ## Minimal synthetic example
 
 This invented instrument example illustrates the interface. Write both files into the same directory. It is an example and contains no official test inputs.
