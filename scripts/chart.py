@@ -326,6 +326,10 @@ def draw_series(ax, panel, data):
 
     kind = panel['type']
     categories = data['x_categories']
+    if 'connect_absent_categories' in panel:
+        if kind != 'line' or not categories or type(panel['connect_absent_categories']) is not bool:
+            raise ValueError('connect_absent_categories requires a boolean on a categorical line panel')
+        data['connect_absent_categories'] = panel['connect_absent_categories']
     category_positions = {value: index for index, value in enumerate(categories)}
     width = 0.76 / len(data['series'])
     log_x, log_y = (panel.get(f'{key}scale', 'linear') == 'log' for key in ('x', 'y'))
@@ -359,7 +363,18 @@ def draw_series(ax, panel, data):
                         warnings.append(f'row {row["source_row"]}: {axis} limit excludes plotted evidence')
         rows = sorted(rows, key=lambda row: row['artist_x']) if kind == 'line' else rows
         if kind == 'line':
-            ax.plot([row['artist_x'] for row in rows], [row['y'] if row['y'] is not None else math.nan for row in rows],
+            xs, ys = [], []
+            for row in rows:
+                x = row['artist_x']
+                if categories and xs and x > xs[-1] + 1:
+                    gaps = categories[xs[-1] + 1:x]
+                    data.setdefault('absent_categories', []).append({'series': key, 'categories': gaps})
+                    if not panel.get('connect_absent_categories', False):
+                        xs.append(xs[-1] + 1)
+                        ys.append(math.nan)
+                xs.append(x)
+                ys.append(row['y'] if row['y'] is not None else math.nan)
+            ax.plot(xs, ys,
                     color=style['color'], linestyle=style['linestyle'], gid=f'{data["id"]}-series-{style["index"]}')
         for row in rows:
             if row['status'] == 'missing':
@@ -479,19 +494,23 @@ def export(spec_file, output, stem):
 def compare(before, after):
     def index(path):
         report = json.loads(path.read_text(encoding='utf-8'))
-        rows, sources, panels = {}, {}, {}
+        rows, sources, panels, encodings = {}, {}, {}, {}
         for panel in report['panels']:
             panel_id = panel['id']
             sources[panel_id] = panel['source']
+            encodings[panel_id] = {k: panel.get(k) for k in ('series', 'legend_order', 'x_type')}
             panels[panel_id] = {k: panel.get(k) for k in ('type', 'axes', 'x_categories', 'y_categories',
-                                  'value_transform', 'interval_definition', 'color_mapping', 'bar_baseline')}
+                                  'value_transform', 'interval_definition', 'color_mapping', 'bar_baseline',
+                                  'absent_categories', 'connect_absent_categories')}
             for row in panel['rows']:
                 rows[row['id']] = row
-        return rows, sources, panels
+        return rows, sources, panels, encodings
 
-    (a, sources_a, panels_a), (b, sources_b, panels_b) = index(before), index(after)
+    (a, sources_a, panels_a, enc_a), (b, sources_b, panels_b, enc_b) = index(before), index(after)
     return {'added': sorted(b.keys() - a.keys()), 'removed': sorted(a.keys() - b.keys()),
             'modified': sorted(key for key in a.keys() & b.keys() if a[key] != b[key]),
+            'encoding_changes': {k: {'before': enc_a.get(k), 'after': enc_b.get(k)}
+                                 for k in sorted(enc_a.keys() | enc_b.keys()) if enc_a.get(k) != enc_b.get(k)},
             'source_changes': sorted(key for key in sources_a.keys() | sources_b.keys() if sources_a.get(key) != sources_b.get(key)),
             'panel_mapping_changes': sorted(key for key in panels_a.keys() | panels_b.keys() if panels_a.get(key) != panels_b.get(key))}
 

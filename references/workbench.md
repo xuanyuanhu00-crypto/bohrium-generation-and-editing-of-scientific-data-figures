@@ -40,6 +40,8 @@ For symmetric error spans set `error` to `{"span":"sd","label":"SD"}`. For expli
 
 Each `mapping.json` records original source fingerprints, selected rows, field names and raw values, measurement and category encodings, error intervals, source and SVG IDs, resolved font, and export metadata. `key` can be a list of column names when an observation needs a compound identifier. Use stable source keys when comparing revisions. The `compare` subcommand reports each added, removed or modified mark, alongside separate source and panel mapping changes. Check visual layout and text separately. Use `figure_io.py diff` to inspect IDs in an edited SVG, and `figure_io.py export` to render its previews. A SHA-256 match establishes file identity, while the exact sheet, header and row establish the field meaning.
 
+For a categorical line plot with several series, set `categories` to the documented order. A missing interior category breaks the affected line even when the entire row is absent. The map records `absent_categories` without adding observations. Set `connect_absent_categories: true` only for an explicit request to connect across absent categories. Explicit missing values always break lines. Numeric x spacing alone does not imply missing measurements.
+
 ## Minimal synthetic example
 
 This invented instrument example illustrates the interface. Write both files into the same directory. It is an example and contains no official test inputs.
@@ -61,3 +63,19 @@ b6,6,B,1.21,0.08
 ```
 
 Run `python3 scripts/chart.py plot.json --out demo --stem response` from a directory where that scripts path resolves. The editable example SVG has two line series and four point objects. The example record for `a6` cites physical CSV row 3, with plotted `x=6`, `y=1.72`, and SD `0.12`. The PNG and PDF can be inspected separately. A style-only series-color edit should add no data changes when the two mapping JSON files are compared.
+
+## Rendered edit check
+
+Read `encoding_changes` from `chart.py compare` for before and after series colors, symbols, line styles, legend order and x-axis type. A presentation edit can legitimately change those while the row identities and values stay fixed. For a changed axis unit recompute any affected values and intervals from the table.
+
+Before touching the source, record the requested object IDs and tight allowed regions on the original preview. Use fractions of the full canvas from its top left in the order left, top, right, bottom. Include room for the new label. For a single live text run, this example illustrates the interface on a synthetic drawing with the given ID and wording. Replace the ID, content, region and evidence locator with the actual work order.
+
+```sh
+python3 /skills/weekly-skill/scripts/edit_proof.py original.svg --id text_5 --replace "Elapsed time" "Visit order" --region 0.29 0.92 0.8 1.0 --evidence "work order, local correction" --out /app/work/rev-01
+```
+
+For an existing revised copy, use `--candidate revised.svg` in place of `--replace OLD NEW`. Repeat `--id` for each expected modified object and `--region` for each approved area. The verifier expects exactly those modified IDs with unchanged surrounding structure. Intentional additions, removals and hierarchy changes need a separate structural review. One text correction must occur once inside a single editable run owned by the given ID. Use the nearest named child for nested labels.
+
+Use a fresh output directory. Example checked output includes `edited.svg`, both versions of the PDF and PNG, and `revision.json` with the source digests, edited IDs, pixel bounds and outside-pixel count. Record the replacement in the content map and use the requested delivery filenames. Exit 2 means inspect the report or error first. Hidden changes, shared definitions affecting a distant object and unexpected structure require review. Do not expand an allowed region just to pass. Check the actual legend and any overlap inside the region.
+
+The renderer dependencies are those of `figure_io.py export`. For visual comparison, Poppler pdftoppm compares PDF rasterizations. With no working Poppler, the script checks exported PNGs using Pillow or its built-in reader for non-interlaced 8-bit RGB/RGBA up to 12 million pixels. The report identifies the route used. Images with linked external resources require a self-contained working copy. Inspect any renderer warnings and separately check font embedding and the other delivery format.
